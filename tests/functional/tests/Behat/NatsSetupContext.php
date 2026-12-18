@@ -2105,6 +2105,40 @@ class NatsSetupContext implements Context
         );
     }
 
+    /**
+     * The send of one message fails with NATS's refusal of the transport's consumer on a work-queue stream (err_code
+     * 10100, #237), and the error names the consumer that reads the subjects and auto_setup, the option to turn off.
+     */
+    #[Then('sending a message should fail naming the consumer :consumerName that reads the work-queue stream')]
+    public function sendingAMessageShouldFailNamingTheConsumerThatReadsTheWorkQueueStream(string $consumerName): void
+    {
+        $process = new Process(['php', 'bin/console', 'app:send-test-messages', '1', '--env=test'], __DIR__ . '/../..');
+        $process->setTimeout(60);
+        $process->run();
+
+        $this->assertCommandFailedSaying($process, 'filtered consumer not unique on workqueue stream. A stream with work-queue retention lets only one consumer read a subject');
+        $this->assertCommandFailedSaying($process, sprintf('the consumer "%s" already reads the subjects of this transport\'s consumer "client"', $consumerName));
+        $this->assertCommandFailedSaying($process, 'turn auto_setup off for it');
+    }
+
+    /**
+     * The stream's consumers, read as the admin, are exactly the one named: a transport that only sends created none.
+     */
+    #[Then('the NATS stream should have only the consumer :consumerName')]
+    public function theNatsStreamShouldHaveOnlyTheConsumerOfTheWorkQueueScenarios(string $consumerName): void
+    {
+        $client = $this->createNatsClient();
+        try {
+            $names = array_map(static fn (\IDCT\NATS\JetStream\Models\ConsumerInfo $consumer): string => $consumer->name, $client->jetStream()->listConsumers($this->testStreamName)->await());
+        } finally {
+            $client->disconnect()->await();
+        }
+
+        if ($names !== [$consumerName]) {
+            throw new \RuntimeException(sprintf('Expected only the consumer "%s" on stream "%s", got %s', $consumerName, $this->testStreamName, json_encode($names)));
+        }
+    }
+
     #[Given('I have a messenger transport configured with max messages per subject of :maxMessages')]
     public function iHaveAMessengerTransportConfiguredWithMaxMessagesPerSubject(int $maxMessages): void
     {
@@ -6027,6 +6061,57 @@ class NatsSetupContext implements Context
         $this->assertTheListingCommandSucceeded();
         $this->theNatsStreamShouldHoldExactlyMessages($count);
         $this->theFailureStreamShouldHoldMessages(0);
+    }
+
+    /**
+     * The transports of "I have a messenger transport with failure transport configured", with without_consumer on the
+     * failure transport: its setup creates the stream alone, as for a failure transport no worker consumes.
+     */
+    #[Given('I have a messenger transport with a failure transport without a consumer configured')]
+    public function iHaveAMessengerTransportWithAFailureTransportWithoutAConsumer(): void
+    {
+        $configContent = sprintf(
+            "framework:\n    messenger:\n        failure_transport: failed_transport\n        transports:\n            test_transport:\n                dsn: 'nats-jetstream://admin:password@localhost:4222/%s/%s?stream_max_age=900'\n                serializer: 'messenger.transport.native_php_serializer'\n                retry_strategy:\n                    max_retries: 1\n                    delay: 100\n                    multiplier: 1\n            failed_transport:\n                dsn: 'nats-jetstream://admin:password@localhost:4222/%s/%s?stream_max_age=900&without_consumer=true'\n                serializer: 'messenger.transport.native_php_serializer'\n                retry_strategy:\n                    max_retries: 0\n        routing:\n            'App\\Async\\FailingMessage': test_transport\n            'App\\Async\\WarningOnWakeupMessage': test_transport\n",
+            $this->testStreamName,
+            $this->testSubject,
+            $this->failedStreamName,
+            $this->failedSubject,
+        );
+
+        file_put_contents(__DIR__ . '/../../config/packages/test_messenger.yaml', $configContent);
+        $this->resetSymfonyCache();
+    }
+
+    /** The consumers the failure stream has, read as the admin from the stream's state. */
+    #[Then('the failure stream should have no consumer')]
+    public function theFailureStreamShouldHaveNoConsumer(): void
+    {
+        $client = $this->createNatsClient();
+        try {
+            $streamInfo = $client->jetStream()->getStream($this->failedStreamName)->await();
+        } finally {
+            $client->disconnect()->await();
+        }
+
+        $state = is_array($streamInfo->raw['state'] ?? null) ? $streamInfo->raw['state'] : [];
+        $consumers = $state['consumer_count'] ?? null;
+        if ($consumers !== 0) {
+            throw new \RuntimeException(sprintf('Expected the failure stream to have no consumer, but its consumer count is %s', var_export($consumers, true)));
+        }
+    }
+
+    /** `messenger:consume` on the failure transport ends with the transport's refusal, which names the option. */
+    #[Then('consuming the failure transport should be refused for its lack of a consumer')]
+    public function consumingTheFailureTransportShouldBeRefused(): void
+    {
+        $process = new Process(['php', 'bin/console', 'messenger:consume', 'failed_transport', '--limit=1', '--time-limit=5', '--no-interaction', '--env=test'], __DIR__ . '/../..');
+        $process->setTimeout(60);
+        $process->run();
+
+        $output = $process->getOutput() . $process->getErrorOutput();
+        if ($process->isSuccessful() || !str_contains(preg_replace('/\s+/', ' ', $output) ?? '', 'has no consumer of this transport (without_consumer)')) {
+            throw new \RuntimeException(sprintf("Expected messenger:consume to be refused for the lack of a consumer. Exit code: %s.\nOutput: %s", var_export($process->getExitCode(), true), $output));
+        }
     }
 
     #[When('I list the failed messages')]

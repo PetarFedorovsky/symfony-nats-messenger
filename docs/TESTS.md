@@ -60,6 +60,7 @@ This document maps each feature of the Symfony NATS Messenger Bridge to the test
 | **A failure transport whose reply inbox is refused (#130)** | `testWithoutAutoSetupAFailureCopyWhoseReplyInboxIsRefusedThrowsTheClientsConnectionException` (without `auto_setup`, the client's `ConnectionException` about the rejected reply-inbox subscription reaches the sender of the failure copy as it is, from the publish), `testWithAutoSetupTheFirstFailureCopyWhoseReplyInboxIsRefusedThrowsTheSetupsRuntimeException` (with `auto_setup`, the first `send()` fails in the setup before anything is published: a plain `\RuntimeException`, `Failed to setup NATS stream 'test-stream': ...`, with the client's `ConnectionException` as previous) |
 | **Igbinary fallback** | `testConstructorWithoutIgbinaryDoesNotCrash` |
 | **TLS DSN** | `testConstructorWithTlsDsnInitializesTransport` |
+| **The work-queue refusal of the transport's consumer (err_code 10100) names the consumer that reads the subjects and the ways out (#237)** | `testSetupNamesTheConsumerThatReadsTheWorkQueueSubjects` (the whole message pinned: the server's words, one consumer per subject on a work-queue stream, the consumer named, the transport's own and one on another subject left out, ways out (a) `auto_setup` off for a transport that only sends, (b) delete a consumer a sending application created, (c) the same `consumer` name and options; the client's exception with err_code 10100 as previous), `testSendWithAutoSetupNamesTheConsumerThatReadsTheWorkQueueSubjects` (the send of an application that only sends next to the worker's consumer: nothing published), `testGetWithAutoSetupNamesTheConsumerThatReadsTheWorkQueueSubjects` (the worker's side, the sender's `client` first: nothing pulled), `testTheWorkQueueRefusalNamesAConsumerThatReadsAnAdditionalSubject` (a consumer on an `additional_subjects` entry only, by `filter_subjects`, named with the one on the topic), `testTheWorkQueueRefusalNamesAConsumerWithoutAFilterOnce`, `testTheWorkQueueRefusalNamesNeitherTheOwnConsumerNorOneOnAnotherSubject` ("another consumer"), `testAWorkQueueRefusalWhoseConsumerListFailsNamesNoConsumer` (data provider: the list refused for lack of permission, answered with an error, lost with the connection: the same message without names, the setup's exception), `testAnotherConsumerRefusalThanTheWorkQueueOneReadsNoConsumerList` (err_code 10099 keeps the plain wording), `testAMoveAndScaleRejectionReadsNoConsumerListUnlikeTheWorkQueueRefusal`. The first seven fail on 5.18.2 |
 
 ### Unanswered Pull (`tests/unit/UnansweredPullTest.php`)
 
@@ -553,6 +554,8 @@ processes through `tests/Support/PhpProcess.php`, and the bootstrap tests are sk
 | **Lazy provisioning on first send** | Auto setup provisions the stream and consumer on the first send |
 | **Re-provisioning after a consumer is removed** | A worker started after the consumer was removed re-provisions it |
 | **Disabled by default** | Without auto setup the stream is not provisioned implicitly |
+| **A send with auto setup next to another application's consumer on a work-queue stream (#237)** | A send with auto setup next to the worker's consumer on a work-queue stream fails naming it (fails on 5.18.2) |
+| **An application that only sends, with auto setup off (#237)** | An application that only sends with auto setup off leaves the <retention> stream to the worker's consumer (work-queue, interest) |
 
 ### Consumer (`tests/functional/features/nats_consumer.feature`)
 
@@ -822,6 +825,37 @@ Runs against `nats-stale` (port 4225, `tests/nats/nats-stale.conf`), a test serv
 |---------|-----------|
 | **`ping_after_idle`** | A message sent after the server dropped the idle connection goes out (one process sends, idles 5 s, sends again: both stored; on 5.1.0 the second send failed with 'Stale Connection') |
 | **Control, check off** | Without the check the message sent after the server dropped the connection fails (`ping_after_idle: 0`: the second send fails, 1 stored), which shows the server really dropped it |
+
+### Without a Consumer (`without_consumer`)
+
+The option that sets a transport up without a consumer, for one that is only sent to and read by id.
+
+- `tests/unit/Options/NatsTransportConfigurationBuilderTest.php`: `testBuildReadsWithoutConsumer` (off by default, read
+  from the DSN and the options), `testBuildAcceptsTheStreamAndPublishOptionsWithoutConsumer`,
+  `testBuildRefusesWhatOnlyAConsumerUsesWithoutConsumer` (each consumer-only option, from the options and from the DSN,
+  and several named in a fixed order), `testBuildRefusesAnInterestStreamWithoutConsumer`,
+  `testBuildKeepsTheConsumersOptionsWithoutTheOption`.
+- `tests/unit/Options/NatsTransportConfigurationTest.php`: `testWithoutConsumerAccessorReturnsConstructorValue` (the
+  constructor's default is a transport with a consumer).
+- `tests/unit/NatsTransportTest.php`: `testSetupWithoutConsumerCreatesTheStreamAlone`,
+  `testSetupWithoutConsumerUpdatesAnExistingStreamAlone`, `testSetupWithoutConsumerRefusesALiveInterestStream` (the
+  caller gets setup()'s `RuntimeException` with its prefix, and the `TransportException` as the previous one),
+  `testSendWithoutConsumerSetsUpTheStreamAloneAndPublishes`, `testGetWithoutConsumerRefusesAndPullsNothing`,
+  `testGetMessageCountWithoutConsumerIsTheStreamsCount`,
+  `testGetMessageCountWithoutConsumerIsZeroWhenTheStreamCannotBeRead`. The JetStream mock expects no `getConsumer` and
+  no `addConsumer`.
+- `tests/unit/ListableReceiverTest.php`: `testAllWithoutConsumerListsWhatTheStreamStoresOnTheTransportsSubjects`,
+  `testFindWithoutConsumerReadsByTheSequenceAlone`, `testAllWithoutConsumerRunsAutoSetupBeforeItReads`,
+  `testRetryingEveryFailedMessageWorksWithoutConsumer` (Symfony's `FailedMessagesRetryCommand`),
+  `testRejectingAListedMessageDeletesItWithoutConsumer`,
+  `testASkippedMessageWithADeduplicationIdStaysInAFailureTransportWithoutConsumer` and
+  `testARedispatchedMessageWithADeduplicationIdLeavesAFailureTransportWithoutConsumer` (the copy of a skip or a
+  redispatch has an id of its own on a consumer-less failure stream too, #230). The double's consumer info has a floor and filters that would
+  hide the messages, and the tests assert that it is never asked.
+- `tests/functional/features/nats_without_consumer.feature`: two scenarios on a real server. The failure transport of
+  the test app has `without_consumer=true`: its stream has no consumer after the setup, after the worker's failure
+  copies and after `messenger:failed:show`, `messenger:failed:retry` and `messenger:failed:remove`, which all work; and
+  `messenger:consume` on it is refused with the transport's message.
 
 ### Failed Messages (`tests/functional/features/nats_failed_messages.feature`)
 
